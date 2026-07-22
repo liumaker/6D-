@@ -2,185 +2,144 @@
 import torch
 import cv2
 import numpy as np
+import trimesh
+import os
+
 from src.datasets.linemod_dataset import LinemodDataset
 from models.pvnet.pvnet_model import PVNet
 from ransac_voting import _batch_ransac_vote
 
+def get_3d_keypoints_from_ply(ply_path):
+    """
+    ä» .ply æ–‡ä»¶ä¸­æå– 8 ä¸ªå…³é”®ç‚¹ (AABB åŒ…å›´ç›’è§’ç‚¹)
+    æ³¨æ„ï¼šè¿™é‡Œè¿”å›çš„ç‚¹æ˜¯ç›¸å¯¹äº mesh.bounds ä¸­å¿ƒçš„ç›¸å¯¹åæ ‡
+    """
+    mesh = trimesh.load(ply_path)
+    
+    # è·å–åŒ…å›´ç›’è¾¹ç•Œ
+    bbox_min = mesh.bounds[0]
+    bbox_max = mesh.bounds[1]
+    
+    # è®¡ç®— 8 ä¸ªè§’ç‚¹
+    points_3d = np.array([
+        [bbox_min[0], bbox_min[1], bbox_max[2]], 
+        [bbox_max[0], bbox_min[1], bbox_max[2]], 
+        [bbox_max[0], bbox_max[1], bbox_max[2]], 
+        [bbox_min[0], bbox_max[1], bbox_max[2]], 
+        
+        [bbox_min[0], bbox_min[1], bbox_min[2]], 
+        [bbox_max[0], bbox_min[1], bbox_min[2]], 
+        [bbox_max[0], bbox_max[1], bbox_min[2]], 
+        [bbox_min[0], bbox_max[1], bbox_min[2]]  
+    ], dtype=np.float64)
+    
+    # ã€å…³é”®ã€‘PVNet è®­ç»ƒæ—¶é€šå¸¸ä¼šå°†æ¨¡å‹ä¸­å¿ƒåŒ–
+    # æˆ‘ä»¬éœ€è¦ç¡®ä¿è¿™é‡Œçš„ 3D ç‚¹ä¹Ÿæ˜¯ä»¥ (0,0,0) ä¸ºä¸­å¿ƒçš„ï¼Œå¦åˆ™ PnP ä¼šå‡ºé”™
+    center = (bbox_min + bbox_max) / 2.0
+    points_3d -= center 
+    
+    return points_3d, center
+
 def visualize_vertex():
-    # 1. Load dataset and model
-    # ×¢Òâ£ºÈ·±£ root_dir Â·¾¶ÕıÈ·£¬ÇÒ obj_id=1 ¶ÔÓ¦µÄÊÇ 'ape'
-    dataset = LinemodDataset(root_dir="dataset/linemod", obj_id=1)
+    obj_id = 1 
+    dataset = LinemodDataset(root_dir="dataset/linemod", obj_id=obj_id)
     model = PVNet(num_keypoints=8)
     
-    # Load the trained weights
     model.load_state_dict(torch.load("pvnet_linemod_obj01.pth"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()
     
-    # 2. Get a test sample
     sample = dataset[10]
     image_tensor = torch.from_numpy(sample["image"]).unsqueeze(0).to(device)
     gt_mask = sample["mask"]
     
-    # === DEBUG: Check dataset keys ===
-    print("=== Dataset Sample Keys ===")
-    for key in sample.keys():
-        val = sample[key]
-        if isinstance(val, np.ndarray):
-            print(f"Key: {key}, Shape: {val.shape}, Dtype: {val.dtype}")
-        else:
-            print(f"Key: {key}, Value: {val}")
-            
-    # 3. Model prediction
     with torch.no_grad():
         outputs = model(image_tensor)
         
-    # 4. Post-processing & Visualization
     h, w = gt_mask.shape[0], gt_mask.shape[1]
     
-    # === RANSAC Voting to find all 8 keypoints ===
-    print("Running RANSAC Voting to find 8 keypoints...")
-    
-    mask_up = torch.nn.functional.interpolate(
-        outputs["mask_pred"], size=(h, w), mode='bilinear'
-    )
+    # === RANSAC Voting ===
+    mask_up = torch.nn.functional.interpolate(outputs["mask_pred"], size=(h, w), mode='bilinear')
     mask_up = (mask_up > 0.5).float().squeeze(1)
     
-    vertex_up = torch.nn.functional.interpolate(
-        outputs["vertex_map"], size=(h, w), mode='bilinear'
-    )
+    vertex_up = torch.nn.functional.interpolate(outputs["vertex_map"], size=(h, w), mode='bilinear')
     vertex_up = vertex_up.view(1, 8, 2, h, w)
     
-    # Execute RANSAC
     pred_keypoints = _batch_ransac_vote(mask_up, vertex_up, k_num=100, inlier_thresh=0.99)
-    # pred_keypoints shape: [1, 8, 2] (y, x format)
     
-    # Convert image to OpenCV BGR format
     img_vis = sample["image"].transpose(1, 2, 0) * 255.0
     img_vis = cv2.cvtColor(img_vis.astype(np.uint8), cv2.COLOR_RGB2BGR)
     
-    # Draw all 8 keypoints on the image
-    kp_2d_pred = pred_keypoints[0].cpu().numpy() # Shape: [8, 2]
+    kp_2d_pred = pred_keypoints[0].cpu().numpy() 
     for i in range(8):
         pt_y, pt_x = int(kp_2d_pred[i][0]), int(kp_2d_pred[i][1])
-        # Draw green circle and index text
-        cv2.circle(img_vis, (pt_x, pt_y), 8, (0, 255, 0), -1)
-        cv2.putText(img_vis, str(i), (pt_x + 10, pt_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+        cv2.circle(img_vis, (pt_x, pt_y), 5, (0, 255, 0), -1)
+        cv2.putText(img_vis, str(i), (pt_x + 5, pt_y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
         
-    cv2.imwrite("vis_all_8_keypoints.png", img_vis)
-    print("Saved all 8 keypoints visualization as 'vis_all_8_keypoints.png'")
-
-    # === 5. PnP Pose Estimation ===
+    # === PnP Pose Estimation ===
+    ply_file_path = f"dataset/models/obj_{obj_id:06d}.ply" 
     
-    # ¡¾ĞŞÕı¡¿»ñÈ¡ 2D ¹Ø¼üµã£¬Ö®Ç°´úÂëÀïÈ±ÉÙÕâÒ»²½
-    points_2d = kp_2d_pred.astype(np.float64) # Shape: [8, 2]
-    
-    # ¡¾ĞŞÕı¡¿LINEMOD ±ê×¼ÄÚ²Î (µ¥Î»: mm)
-    # Èç¹ûÄãµÄÊı¾İ¼¯ÊÇÔ¤´¦Àí¹ıµÄ£¬ÄÚ²Î¿ÉÄÜÊÇÕâ¸ö£»Èç¹ûÊÇÔ­Ê¼Êı¾İ£¬Çë¼ì²é dataset ÀàÀïµÄ fx, fy, cx, cy
-    K = np.array([
-        [572.4114, 0,      325.2611],
-        [0,       573.5704, 242.0489],
-        [0,       0,      1]
-    ], dtype=np.float64)
-    
-    # ¶¨Òå LINEMOD ÎïÌåµÄ±ê×¼ 3D ±ß½ç¿ò (µ¥Î»: mm)
-    LINEMOD_BBOXES = {
-        'ape':      [-69.75, -75.48, -45.00, 73.44, 69.00, 52.25],
-        'benchvise':[-115.20, -101.40, -94.20, 113.25, 103.05, 96.00],
-        'cam':      [-65.25, -70.50, -45.00, 67.50, 67.50, 48.75],
-        'can':      [-49.50, -67.50, -67.50, 49.50, 67.50, 67.50],
-        'cat':      [-94.50, -85.50, -75.00, 94.50, 85.50, 75.00],
-        'duck':     [-75.00, -75.00, -45.00, 75.00, 75.00, 45.00],
-        'driller':  [-115.20, -101.40, -94.20, 113.25, 103.05, 96.00], 
-        'eggbox':   [-75.00, -75.00, -45.00, 75.00, 75.00, 45.00],
-        'glue':     [-75.00, -75.00, -45.00, 75.00, 75.00, 45.00],
-        'holepuncher':[-75.00, -75.00, -45.00, 75.00, 75.00, 45.00],
-        'iron':     [-115.20, -101.40, -94.20, 113.25, 103.05, 96.00],
-        'lamp':     [-75.00, -75.00, -45.00, 75.00, 75.00, 45.00],
-        'phone':    [-75.00, -75.00, -45.00, 75.00, 75.00, 45.00]
-    }
-    
-    # »ñÈ¡ÎïÌåÀà±ğÃû³Æ
-    object_class = sample.get('class', 'ape') 
-    
-    if object_class in LINEMOD_BBOXES:
-        bbox = LINEMOD_BBOXES[object_class]
+    if not os.path.exists(ply_file_path):
+        print(f"âŒ Error: PLY file not found at {ply_file_path}")
+        return
         
-        w, h, d = 143.19, 144.55, 97.25  # x_max-x_min, y_max-y_min, z_max-z_min
-        
-        # === 2. ĞŞÕıºóµÄ 3D ¹Ø¼üµã¶¨Òå (ÊÊÅä PVNet) ===
-        # PVNet Í¨³£Ê¹ÓÃÕâÖÖË³Ğò£º
-        # 0:×óÏÂÇ°, 1:ÓÒÏÂÇ°, 2:ÓÒÉÏÇ°, 3:×óÉÏÇ°
-        # 4:×óÏÂºó, 5:ÓÒÏÂºó, 6:ÓÒÉÏºó, 7:×óÉÏºó
-        half_w, half_h, half_d = w/2, h/2, d/2
-        
-        points_3d = np.array([
-            [-half_w, -half_h,  half_d], # 0
-            [ half_w, -half_h,  half_d], # 1
-            [ half_w,  half_h,  half_d], # 2
-            [-half_w,  half_h,  half_d], # 3
-            [-half_w, -half_h, -half_d], # 4
-            [ half_w, -half_h, -half_d], # 5
-            [ half_w,  half_h, -half_d], # 6
-            [-half_w,  half_h, -half_d]  # 7
-        ], dtype=np.float64)
-        # Ö´ĞĞ PnP
-        success, rvec, tvec = cv2.solvePnP(
-            points_3d, 
-            points_2d, 
-            K, 
-            None, 
-            flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        
-        if success:
-            print("? PnP Success! Pose calculated using standard bounding box.")
-            R_pred, _ = cv2.Rodrigues(rvec)
-            
-            # --- ¿ÉÊÓ»¯ÖØÍ¶Ó°½á¹û ---
-            # ½« 3D µãÍ¶Ó°»ØÍ¼Ïñ
-            projected_points, _ = cv2.projectPoints(points_3d, rvec, tvec, K, None)
-            projected_points = projected_points.reshape(-1, 2).astype(int)
-            
-            # »­³ö 3D ±ß½ç¿òµÄ±ß
-            edges = [(0,1), (1,3), (3,2), (2,0), (4,5), (5,7), (7,6), (6,4), (0,4), (1,5), (2,6), (3,7)]
-            for start, end in edges:
-                p1 = tuple(projected_points[start])
-                p2 = tuple(projected_points[end])
-                cv2.line(img_vis, p1, p2, (255, 0, 0), 2) # À¶É«Ïß¿ò
-            
-            cv2.imwrite("vis_pnp_result.png", img_vis)
-            print("Saved PnP result as 'vis_pnp_result.png'")
-            
-        else:
-            print("? PnP Failed.")
+    # è·å–å»ä¸­å¿ƒåŒ–çš„ 3D ç‚¹
+    points_3d, mesh_center = get_3d_keypoints_from_ply(ply_file_path)
+    
+    if "cam_K" in sample:
+        K = np.array(sample["cam_K"], dtype=np.float64)
     else:
-        print(f"?? Object class '{object_class}' not found in standard LINEMOD list.")
-        
+        K = np.array([[572.4114, 0, 325.2611], [0, 573.5704, 242.0489], [0, 0, 1]], dtype=np.float64)
+    
+    points_2d = kp_2d_pred.astype(np.float64)
+    
+    success, rvec, tvec = cv2.solvePnP(points_3d, points_2d, K, None, flags=cv2.SOLVEPNP_ITERATIVE)
+    
     if success:
-        # 1. »ñÈ¡Ğı×ª¾ØÕóºÍÆ½ÒÆÏòÁ¿
-        R_pred, _ = cv2.Rodrigues(rvec)
+        print("âœ… PnP Success!")
         
-        # 2. ¶¨Òå 3D ×ø±êÖá (Xºì, YÂÌ, ZÀ¶)
-        axis_points = np.float64([[0,0,0], [50,0,0], [0,50,0], [0,0,50]]) 
+        # 1. ç»˜åˆ¶ 3D è¾¹ç•Œæ¡† (ä½¿ç”¨é’è‰²ä»¥ç¤ºåŒºåˆ«)
+        projected_points, _ = cv2.projectPoints(points_3d, rvec, tvec, K, None)
+        projected_points = projected_points.reshape(-1, 2).astype(int)
         
-        # 3. Í¶Ó°µ½ 2D Í¼Ïñ
+        edges = [(0,1), (1,3), (3,2), (2,0), (4,5), (5,7), (7,6), (6,4), (0,4), (1,5), (2,6), (3,7)]
+        for start, end in edges:
+            p1 = tuple(projected_points[start])
+            p2 = tuple(projected_points[end])
+            cv2.line(img_vis, p1, p2, (255, 150, 0), 2) 
+        
+        # 2. ç»˜åˆ¶åæ ‡è½´
+        # åŠ¨æ€è®¡ç®—è½´é•¿ï¼šå–ç‰©ä½“ç›´å¾„çš„ 1/3ï¼Œé¿å…è½´å¤ªé•¿æˆ–å¤ªçŸ­
+        mesh = trimesh.load(ply_file_path)
+        diameter = np.linalg.norm(mesh.extents) 
+        axis_length = diameter / 3.0
+        
+        # å®šä¹‰åæ ‡è½´ï¼šåŸç‚¹åœ¨ (0,0,0)ï¼Œå³ç‰©ä½“çš„å‡ ä½•ä¸­å¿ƒ
+        axis_points = np.float64([
+            [0, 0, 0], 
+            [axis_length, 0, 0], 
+            [0, axis_length, 0], 
+            [0, 0, axis_length]
+        ])
+        
         imgpts, _ = cv2.projectPoints(axis_points, rvec, tvec, K, None)
         
-        # 4. »­Í¼
         origin = tuple(imgpts[0].ravel().astype(int))
         x_end = tuple(imgpts[1].ravel().astype(int))
         y_end = tuple(imgpts[2].ravel().astype(int))
         z_end = tuple(imgpts[3].ravel().astype(int))
         
-        cv2.line(img_vis, origin, x_end, (0,0,255), 3) # XÖá ºì
-        cv2.line(img_vis, origin, y_end, (0,255,0), 3) # YÖá ÂÌ
-        cv2.line(img_vis, origin, z_end, (255,0,0), 3) # ZÖá À¶
+        # X: çº¢, Y: ç»¿, Z: è“
+        cv2.line(img_vis, origin, x_end, (0, 0, 255), 3) 
+        cv2.line(img_vis, origin, y_end, (0, 255, 0), 3) 
+        cv2.line(img_vis, origin, z_end, (255, 0, 0), 3) 
         
-        # 5. ±£´æ½á¹û
-        cv2.imwrite("pose_result.png", img_vis)
-        print("Saved pose visualization.")
+        cv2.imwrite("pose_result_final.png", img_vis)
+        print("Saved final pose visualization as 'pose_result_final.png'")
+        
+    else:
+        print("âŒ PnP Failed.")
 
 if __name__ == "__main__":
     visualize_vertex()
