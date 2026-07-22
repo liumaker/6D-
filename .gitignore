@@ -1,0 +1,35 @@
+# 1. 忽略你的数据库、图片和数据集文件夹（请根据实际情况修改文件夹名）
+database/
+datasets/
+data/
+*.png
+*.jpg
+*.jpeg
+*.bmp
+
+# 2. 忽略数据库文件
+*.db
+*.sqlite3
+
+# 3. 忽略 Python 缓存和编译文件
+__pycache__/
+*.py[cod]
+*.class
+*.so
+
+# 4. 忽略环境变量和敏感信息
+.env
+*.pem
+*.key
+
+# 5. 忽略常见的 IDE 和系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 6. 忽略模型权重和训练日志（通常文件很大，不建议上传）
+checkpoints/
+logs/
+*.pth
+*.pt
