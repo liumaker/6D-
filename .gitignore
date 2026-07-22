@@ -6,7 +6,7 @@ data/
 *.jpg
 *.jpeg
 *.bmp
-
+dataset/
 # 2. 忽略数据库文件
 *.db
 *.sqlite3
